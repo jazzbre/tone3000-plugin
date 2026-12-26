@@ -36,8 +36,8 @@ PluginRoot::PluginRoot(Services& services)
   setDescription("With a control focused, period and comma move to the next and previous group of controls.");
 
   header_.onToggleTuner = [this](bool show) { setTunerShown(show); };
-  header_.onStereoToggle = [this](bool stereo) {
-    closeTunerThen([&] { services_.chain.setStereoMode(stereo); });
+  header_.onModeChange = [this](ChainMode mode) {
+    closeTunerThen([this, mode] { services_.chain.setChainMode(mode); });
   };
   header_.onUndo = [this] { closeTunerThen([&] { services_.chain.undo(); }); };
   header_.onRedo = [this] { closeTunerThen([&] { services_.chain.redo(); }); };

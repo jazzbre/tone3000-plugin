@@ -65,6 +65,8 @@ public:
   bool tileKey(GalleryTile& tile, const juce::KeyPress& key) override;
 
 private:
+  class ParallelBoard;
+  std::unique_ptr<ParallelBoard> parallel_;
   class Ghost;
   class Column;
   // The items of every lane, indexed by ChainSide.

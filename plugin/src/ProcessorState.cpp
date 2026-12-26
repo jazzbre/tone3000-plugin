@@ -194,6 +194,9 @@ juce::ValueTree TONE3000Processor::serializeBlockSettings(const ChainBlock& bloc
   blockState.setProperty("irStereo", block.irStereoEnabled, nullptr);
   blockState.setProperty("inputGain", block.inputGainNormalized, nullptr);
   blockState.setProperty("outputGain", block.outputGainNormalized, nullptr);
+  if (block.parallelLane != 0) {
+    blockState.setProperty("parallelLane", block.parallelLane, nullptr);
+  }
   blockState.setProperty("mix", block.mixNormalized, nullptr);
 
   if (block.type != ChainBlockType::INSERT) {
@@ -212,6 +215,7 @@ void TONE3000Processor::applyBlockSettings(ChainBlock& block, const juce::ValueT
   block.irStereoEnabled = static_cast<bool>(blockState.getProperty("irStereo", true));
   block.inputGainNormalized = static_cast<float>(blockState.getProperty("inputGain", 0.5f));
   block.outputGainNormalized = static_cast<float>(blockState.getProperty("outputGain", 0.5f));
+  block.parallelLane = static_cast<int>(blockState.getProperty("parallelLane", 0));
   block.mixNormalized = static_cast<float>(blockState.getProperty("mix", 1.0f));
 
   // States from before per-block sizes restore as lite (0.0). An engine the

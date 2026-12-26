@@ -8,9 +8,12 @@
 
 bool TONE3000Processor::laneLive(ChainSide side) const {
   switch (side) {
-    case ChainSide::Right: return stereoEnabled.load();
-    case ChainSide::Head: return chainBranch.active;
-    case ChainSide::Tail: return chainMerge.active;
+    case ChainSide::Right:
+      return isStereoMode();
+    case ChainSide::Head:
+      return chainBranch.active || isParallelMode();
+    case ChainSide::Tail:
+      return chainMerge.active || isParallelMode();
     case ChainSide::Left: break;
   }
   return true;
@@ -368,6 +371,7 @@ ChainBlock& TONE3000Processor::placeToneBlock(std::unique_ptr<ChainBlock> block,
   // is fine). Alignment then re-pads the lane, which appends a fresh
   // trailing insert once every minimum slot holds a tone.
   if (slot != targetLane->end()) {
+    block->parallelLane = (*slot)->parallelLane;
     std::swap(*slot, block);
     if (displaced != nullptr)
       *displaced = std::move(block);
@@ -404,6 +408,9 @@ std::string TONE3000Processor::landToneBlock(std::unique_ptr<ChainBlock> block,
   const std::string newId = block->id;
   Lane& target = *editableLane(side);  // callers checked it is live
   index = juce::jlimit(0, static_cast<int>(target.size()), index);
+  if (index < static_cast<int>(target.size())) {
+    block->parallelLane = target[index]->parallelLane;
+  }
   if (index < static_cast<int>(target.size()) && isInsertBlock(target[static_cast<size_t>(index)]))
     target[static_cast<size_t>(index)] = std::move(block);  // paste fills the empty tile
   else
@@ -413,6 +420,20 @@ std::string TONE3000Processor::landToneBlock(std::unique_ptr<ChainBlock> block,
   bumpChainRevision();
   queueActiveModelLoad(*findBlockById(newId));
   return newId;
+}
+
+std::unique_ptr<ChainBlock> TONE3000Processor::cloneToneBlock(const ChainBlock& original) {
+  const std::string newId = juce::Uuid().toString().toStdString();
+  auto clone = std::make_unique<ChainBlock>(newId, original.type);
+  applyBlockSettings(*clone, serializeBlockSettings(original));
+  setToneOnBlock(*clone, original.toneId, original.toneJson, original.toneVar);
+  clone->activeModelId = original.activeModelId;
+  clone->modelCache = original.modelCache;
+  clone->loaded = false;
+  clone->modelLoading = true;
+  clone->applyDefaultMixOnLoad = false;  // the copied mix is a setting, not a default
+
+  return clone;
 }
 
 std::string TONE3000Processor::duplicateChainBlock(const std::string& sourceBlockId,
@@ -441,16 +462,8 @@ std::string TONE3000Processor::duplicateChainBlock(const std::string& sourceBloc
   // directly: the clone re-loads its model cache-first, so it comes up
   // without a network round trip and sounds identical the moment the engine
   // lands.
-  const std::string newId = juce::Uuid().toString().toStdString();
-  auto clone = std::make_unique<ChainBlock>(newId, source->type);
-  applyBlockSettings(*clone, serializeBlockSettings(*source));
-  setToneOnBlock(*clone, source->toneId, source->toneJson, source->toneVar);
-  clone->activeModelId = source->activeModelId;
-  clone->modelCache = source->modelCache;
-  clone->loaded = false;
-  clone->modelLoading = true;
-  clone->applyDefaultMixOnLoad = false;  // the copied mix is a setting, not a default
-
+  auto clone = cloneToneBlock(*source);
+  const auto newId = clone->id;
   landToneBlock(std::move(clone), side, index);
   DBG("Duplicated block " << sourceBlockId << " -> " << newId << " (" << side << " @ " << index
                           << ")");
@@ -1177,6 +1190,7 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
     double inputDbu = 0.0, outputDbu = 0.0;
     bool enabled = true, normalize = true;
     double slimSize = 0.0;
+    int parallelLane = 0;
     float inputGain = 0.5f, outputGain = 0.5f, mix = 1.0f;
     juce::var eq;
     bool rtFailed = false;
@@ -1185,6 +1199,8 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
 
   juce::uint32 revision = 0;
   std::vector<BlockRow> left, right, head, tail;
+  bool parallel = false, limiter = false;
+  std::vector<ParallelMix> mixes;
   bool stereo = false, canUndo = false, canRedo = false, branched = false, merged = false,
        mergeMono = false;
   bool canPaste = false, atDefault = false, stereoIr = false;
@@ -1207,7 +1223,14 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
       return unchanged.get();
     }
 
-    stereo = stereoEnabled.load();
+    stereo = isStereoMode();
+    parallel = isParallelMode();
+    if (parallel) {
+      limiter = parallelLimiter.load();
+      for (const auto& row : parallelLanes) {
+        mixes.push_back(row);
+      }
+    }
 
     // What a loaded IR block does with its file, by the audio loop's rule
     // (useStereoIr in processLane). The first mono reason wins.
@@ -1240,6 +1263,7 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
         const auto& block = l[i];
         BlockRow row;
         row.id = juce::String(block->id);
+        row.parallelLane = block->parallelLane;
         // Drain the audio thread's failure flag; the RT path can't build
         // strings or write logs, so it gets reported below, outside the lock.
         row.rtFailed = block->rtProcessingFailed.exchange(false);
@@ -1256,7 +1280,10 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
         row.modelLoading = block->modelLoading;
         row.irLong = block->type == ChainBlockType::IR && block->irIsLong;
         if (block->type == ChainBlockType::IR && block->loaded && block->convolverMono != nullptr) {
-          row.irImage = irImageOf(*block, i < lastNamIndex, onChain);
+          const int limit = parallel && side == ChainSide::Left
+                                ? parallelNamLimit(parallelLanes[block->parallelLane])
+                                : lastNamIndex;
+          row.irImage = irImageOf(*block, i < limit, onChain);
           stereoIr = stereoIr || (block->enabled && row.irImage == "stereo");
         }
         // NAM calibration metadata off the loaded engine, absent when the
@@ -1285,8 +1312,8 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
       }
     };
 
-    branched = chainBranch.active;
-    merged = chainMerge.active;
+    branched = laneLive(ChainSide::Head);
+    merged = laneLive(ChainSide::Tail);
     if (branched)
       copyLane(ChainSide::Head, head);
     copyLane(ChainSide::Left, left);
@@ -1318,6 +1345,7 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
 
       juce::DynamicObject::Ptr item = new juce::DynamicObject();
       item->setProperty("blockId", row.id);
+      item->setProperty("parallelLane", row.parallelLane);
 
       if (row.isInsert) {
         item->setProperty("kind", "insert");
@@ -1403,6 +1431,21 @@ juce::var TONE3000Processor::getChainState(int knownRevision) const {
     state->setProperty("preset", juce::var(preset.get()));
   }
   state->setProperty("stereoEnabled", stereo);
+  state->setProperty("parallelEnabled", parallel);
+  if (parallel) {
+    juce::Array<juce::var> rows;
+    for (const auto& mix : mixes) {
+      juce::DynamicObject::Ptr row = new juce::DynamicObject();
+      row->setProperty("gain", mix.gain);
+      row->setProperty("pan", mix.pan);
+      row->setProperty("mute", mix.mute);
+      row->setProperty("solo", mix.solo);
+      row->setProperty("invert", mix.invert);
+      rows.add(juce::var(row.get()));
+    }
+    state->setProperty("parallelLanes", rows);
+    state->setProperty("parallelLimiter", limiter);
+  }
   // The block playing an auditioned tone, while one is up (see
   // beginAudition): a tone block of the lanes below that is not part of the
   // chain until it is committed.
@@ -1478,9 +1521,9 @@ juce::var TONE3000Processor::getMeterLevels() const {
     // the routing state. Hold time is a few property writes, so contention
     // with the audio thread is negligible even at per-frame polling rates.
     juce::ScopedLock lock(chainMutex);
-    root->setProperty("correlation", !stereoEnabled.load()    ? spreadCorrelation.value()
+    root->setProperty("correlation", !isStereoMode() ? spreadCorrelation.value()
                                      : mergeMixing() ? mergeMixer.correlation()
-                                                            : stereoOffset.correlation());
+                                                     : stereoOffset.correlation());
     for (const auto& chain : lanes) {
       for (const auto& block : chain) {
         if (block->type == ChainBlockType::INSERT)
@@ -1500,47 +1543,211 @@ juce::var TONE3000Processor::getMeterLevels() const {
 }
 
 // ####################
-// STEREO MODE
-// ####################
-void TONE3000Processor::setStereoMode(bool enabled) {
-  // Mono ↔ stereo rewires the whole routing (one chain on both channels ↔
-  // two independent lanes) with no single block to fade, so mute-splice like
-  // reorder. Cheap early-out first: no fade when nothing changes.
-  if (stereoEnabled.load() == enabled)
+// All rows share the main block store so model loads, MIDI, history and
+// audition keep resolving the same globally unique block IDs.
+void TONE3000Processor::alignParallelLanes() {
+  auto& blocks = lane(ChainSide::Left);
+  if (parallelLanes.empty()) {
+    parallelLanes.resize(2);
+    for (auto& row : parallelLanes) {
+      row.prepare(chainSampleRate());
+    }
+  }
+  const int count = static_cast<int>(parallelLanes.size());
+  for (auto& block : blocks) {
+    block->parallelLane = juce::jlimit(0, count - 1, block->parallelLane);
+  }
+  std::stable_sort(blocks.begin(), blocks.end(), [](const auto& a, const auto& b) {
+    if (a->parallelLane != b->parallelLane) {
+      return a->parallelLane < b->parallelLane;
+    }
+    return !isInsertBlock(a) && isInsertBlock(b);
+  });
+  int cursor = 0;
+  for (int index = 0; index < count; ++index) {
+    auto& row = parallelLanes[index];
+    row.first = cursor;
+    const auto inRow = [&] {
+      return cursor < static_cast<int>(blocks.size()) && blocks[cursor]->parallelLane == index;
+    };
+    while (inRow() && !isInsertBlock(blocks[cursor])) {
+      ++cursor;
+    }
+    row.end = cursor;
+    if (!inRow()) {
+      auto slot = makeInsertBlock();
+      slot->parallelLane = index;
+      blocks.insert(blocks.begin() + cursor, std::move(slot));
+    }
+    ++cursor;
+    while (inRow()) {
+      blocks.erase(blocks.begin() + cursor);
+    }
+  }
+  for (auto side : {ChainSide::Head, ChainSide::Tail}) {
+    normalizeLaneInserts(lane(side), kMinLaneSlots);
+  }
+}
+
+bool TONE3000Processor::editParallel(const ParallelEdit& edit) {
+  using E = ParallelEdit;
+  const bool structural = edit.action == E::Add || edit.action == E::Duplicate ||
+                          edit.action == E::Remove || edit.action == E::Move;
+  Lane retired;
+  std::optional<ChainEditFade> fade;
+  if (structural) {
+    fade.emplace(*this);
+  }
+  juce::ScopedLock lock(chainMutex);
+  if (!isParallelMode() || !std::isfinite(edit.value)) {
+    return false;
+  }
+  const int count = static_cast<int>(parallelLanes.size());
+  const bool shared = edit.action == E::Move && (edit.lane == E::head || edit.lane == E::tail);
+  if (!shared && (edit.lane < 0 || edit.lane >= count)) {
+    return false;
+  }
+  auto& blocks = lane(ChainSide::Left);
+  if (edit.action == E::Move) {
+    Lane* source = nullptr;
+    int from = -1;
+    for (auto side : {ChainSide::Head, ChainSide::Left, ChainSide::Tail}) {
+      from = slotIndexIn(lane(side), edit.blockId);
+      if (from >= 0) {
+        source = &lane(side);
+        break;
+      }
+    }
+    if (!source || isInsertBlock((*source)[from])) {
+      return false;
+    }
+    auto& target = edit.lane == E::head   ? lane(ChainSide::Head)
+                   : edit.lane == E::tail ? lane(ChainSide::Tail)
+                                          : blocks;
+    const int first = shared ? 0 : parallelLanes[edit.lane].first;
+    const int end = shared ? static_cast<int>(target.size()) : parallelLanes[edit.lane].end;
+    int to = juce::jlimit(first, end, first + edit.position);
+    if (&target == source && from < to) {
+      --to;
+    }
+    pushChainHistory();
+    auto block = std::move((*source)[from]);
+    source->erase(source->begin() + from);
+    block->parallelLane = shared ? 0 : edit.lane;
+    target.insert(target.begin() + to, std::move(block));
+  }
+  else {
+    if (edit.action == E::Remove && count == 1) {
+      return false;
+    }
+    auto& row = parallelLanes[edit.lane];
+    const auto gesture = edit.action == E::Pan ? "lanePan:" : "laneGain:";
+    pushChainHistory(edit.continuous() ? gesture + juce::String(edit.lane) : juce::String());
+    switch (edit.action) {
+      case E::Pan:
+        row.pan = juce::jlimit(0.0f, 1.0f, edit.value);
+        break;
+      case E::Gain:
+        row.gain = juce::jlimit(0.0f, 2.0f, edit.value);
+        break;
+      case E::Mute:
+        row.mute = edit.value != 0;
+        break;
+      case E::Solo:
+        row.solo = edit.value != 0;
+        break;
+      case E::Invert:
+        row.invert = edit.value != 0;
+        break;
+      case E::Limiter:
+        parallelLimiter.store(edit.value != 0);
+        break;
+      case E::Remove: {
+        for (int index = row.first; index <= row.end; ++index) {
+          retired.push_back(std::move(blocks[index]));
+        }
+        blocks.erase(blocks.begin() + row.first, blocks.begin() + row.end + 1);
+        parallelLanes.erase(parallelLanes.begin() + edit.lane);
+        for (auto& block : blocks) {
+          if (block->parallelLane > edit.lane) {
+            --block->parallelLane;
+          }
+        }
+        break;
+      }
+      case E::Duplicate:
+      case E::Add: {
+        ParallelLane added;
+        added.prepare(chainSampleRate());
+        if (edit.action == E::Duplicate) {
+          static_cast<ParallelMix&>(added) = row;
+          for (int index = row.first; index < row.end; ++index) {
+            auto clone = cloneToneBlock(*blocks[index]);
+            clone->parallelLane = count;
+            blocks.push_back(std::move(clone));
+            queueActiveModelLoad(*blocks.back());
+          }
+        }
+        parallelLanes.push_back(added);
+        break;
+      }
+      case E::Move:
+        break;
+    }
+  }
+  if (structural) {
+    alignLaneLengths();
+    refreshIrTailLength();
+  }
+  if (edit.continuous()) {
+    deferredRevisionBump();
+  } else {
+    bumpChainRevision();
+  }
+  return true;
+}
+
+void TONE3000Processor::setChainMode(ChainMode mode) {
+  if (chainMode.load() == mode) {
     return;
+  }
 
   ChainEditFade editFade(*this);
   juce::ScopedLock lock(chainMutex);
 
-  if (stereoEnabled.load() == enabled)
+  if (chainMode.load() == mode) {
     return;
+  }
 
   pushChainHistory();
 
-  auto& right = lane(ChainSide::Right);
-  stereoEnabled.store(enabled);
-
-  if (!enabled)
+  if (isParallelMode()) {
+    auto keepShared = [&](ChainSide side, SharedLane& shared) {
+      auto& blocks = lane(side);
+      if (!shared.active) {
+        shared.active = !std::all_of(blocks.begin(), blocks.end(), isInsertBlock);
+        if (!shared.active) {
+          blocks.clear();
+        }
+      }
+    };
+    keepShared(ChainSide::Head, chainBranch);
+    keepShared(ChainSide::Tail, chainMerge);
+  }
+  chainMode.store(mode);
+  if (!isStereoMode()) {
     pendingAddSide = ChainSide::Left;
-
-  // The routing and the shared lanes stay as they are: mono mode plays the
-  // Left path through the same rig. The tail's baseline counts the chains
-  // the mode shows.
+  }
   alignLaneLengths();
   enforceBranchInputMode();
-
-  // Make sure the right chain's engines are ready to run in the chain domain.
-  if (enabled)
-    prepareChain(right);
-
-  // Dual mono only applies to a mono chain, so with it selected the mode
-  // switch moves the NAM voice requirement (see wantedNamVoices): rebuild
-  // the engines and hold this fade until they land, like a preset load.
-  if (requeueNamEnginesForVoiceCount())
+  if (isStereoMode()) {
+    prepareChain(lane(ChainSide::Right));
+  }
+  if (requeueNamEnginesForVoiceCount()) {
     editFade.releaseWhenChainLoadsSettle();
+  }
 
   bumpChainRevision();
-  DBG("Stereo mode " << (enabled ? "enabled" : "disabled"));
 }
 
 // ####################
@@ -1568,6 +1775,10 @@ void TONE3000Processor::alignLaneLengths() {
   Lane& right = lane(ChainSide::Right);
   Lane& tail = lane(ChainSide::Tail);
 
+  if (isParallelMode()) {
+    alignParallelLanes();
+    return;
+  }
   if (!chainBranch.active && !head.empty()) {
     // A head that held no tone was only its one empty slot: nothing to
     // return, and the home chain keeps its own slots where they are.
@@ -1600,7 +1811,7 @@ void TONE3000Processor::alignLaneLengths() {
   }
   keepOneSlot(left);
   keepOneSlot(right);
-  const size_t chainColumns = stereoEnabled.load() ? std::max(left.size(), right.size()) : left.size();
+  const size_t chainColumns = isStereoMode() ? std::max(left.size(), right.size()) : left.size();
   normalizeLaneInserts(tail, headColumns + static_cast<int>(chainColumns));
 }
 
@@ -1617,8 +1828,7 @@ bool TONE3000Processor::setSharedLane(SharedLane& shared, ChainSide laneSide,
 
   const auto home = chainSideFromName(side);
   const bool onChain = home == ChainSide::Left || home == ChainSide::Right;
-  const int afterIdx =
-      stereoEnabled.load() && onChain ? slotIndexIn(lane(*home), afterBlockId) : -1;
+  const int afterIdx = isStereoMode() && onChain ? slotIndexIn(lane(*home), afterBlockId) : -1;
   if (shared.active || afterIdx < 0) {
     DBG("Routing rejected: already set, or not a slot of a chain in stereo mode");
     return false;
@@ -1668,13 +1878,13 @@ bool TONE3000Processor::setChainMerge(const juce::String& side,
 bool TONE3000Processor::clearSharedLane(SharedLane& shared, ChainSide laneSide) {
   {
     juce::ScopedLock lock(chainMutex);
-    if (!shared.active || !stereoEnabled.load())
+    if (!shared.active || !isStereoMode())
       return false;  // nothing to clear: no fade, no history entry
   }
 
   ChainEditFade editFade(*this);
   juce::ScopedLock lock(chainMutex);
-  if (!shared.active || !stereoEnabled.load())
+  if (!shared.active || !isStereoMode())
     return false;
 
   pushChainHistory();
@@ -1706,7 +1916,7 @@ bool TONE3000Processor::swapChains() {
   ChainEditFade editFade(*this);
   juce::ScopedLock lock(chainMutex);
 
-  if (!stereoEnabled.load())
+  if (!isStereoMode())
     return false;
 
   pushChainHistory();
@@ -1756,13 +1966,17 @@ bool TONE3000Processor::setBlockParam(const std::string& blockId, const juce::St
 
   if (param == "enabled") {
     block->enabled = value > 0.5;
-  } else if (param == "normalize") {
+  }
+  else if (param == "normalize") {
     block->normalizeEnabled = value > 0.5;
-  } else if (param == "inputGain") {
+  }
+  else if (param == "inputGain") {
     block->inputGainNormalized = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
-  } else if (param == "outputGain") {
+  }
+  else if (param == "outputGain") {
     block->outputGainNormalized = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
-  } else if (param == "mix") {
+  }
+  else if (param == "mix") {
     block->mixNormalized = juce::jlimit(0.0f, 1.0f, static_cast<float>(value));
   }
 

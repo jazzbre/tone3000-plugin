@@ -110,7 +110,12 @@ bool ProcessorBackend::setChainMerge(const juce::String& side, const std::string
   return processor_.setChainMerge(side, afterBlockId);
 }
 bool ProcessorBackend::clearChainMerge() { return processor_.clearChainMerge(); }
-void ProcessorBackend::setStereoMode(bool enabled) { processor_.setStereoMode(enabled); }
+bool ProcessorBackend::editParallel(const ParallelEdit& edit) {
+  return processor_.editParallel(edit);
+}
+void ProcessorBackend::setChainMode(ChainMode mode) {
+  processor_.setChainMode(mode);
+}
 void ProcessorBackend::setSpreadPre(bool pre) { processor_.setSpreadPre(pre); }
 void ProcessorBackend::setInputMode(const juce::String& mode) {
   processor_.setInputMode(TONE3000Processor::inputModeFromString(mode));

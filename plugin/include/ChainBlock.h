@@ -313,6 +313,7 @@ struct ChainBlock {
   juce::LinearSmoothedValue<float> inputGainSmoother;
   float outputGainNormalized{0.5f};  // 0.5 = unity gain
   juce::LinearSmoothedValue<float> outputGainSmoother;
+  int parallelLane = 0;
   float mixNormalized{1.0f};  // 0 = dry, 1 = wet
   juce::LinearSmoothedValue<float> mixSmoother;
 

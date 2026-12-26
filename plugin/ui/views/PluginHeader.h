@@ -29,7 +29,7 @@ public:
   void focusAccount() { if (account_.isShowing()) account_.grabKeyboardFocus(); }
 
   std::function<void(bool show)> onToggleTuner;
-  std::function<void(bool stereo)> onStereoToggle;
+  std::function<void(ChainMode mode)> onModeChange;
   std::function<void()> onUndo, onRedo, onOpenSettings, onLogin, onLogout;
 
   void paint(juce::Graphics& g) override;

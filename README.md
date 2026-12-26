@@ -292,6 +292,20 @@ flowchart LR
   (it also covers the stereo-mode Align feature below, and what happens on a
   rig that can't reproduce stereo at all: Spread stays idle and greyed out,
   while stereo chains keep running and are summed to mono).
+- **Parallel mode** (the third routing icon) sends the same signal through
+  independent rows. Start with two lanes, then use **+ Lane** or the copy
+  icon to add more. Each row runs its blocks in series. Drag a tone between
+  rows or into **PRE** or **POST** for processing shared by all rows. Empty
+  rows are silent. The stereo right row stays saved but silent.
+  Set each lane to 0-200% independently. Double-click gain to return to 100%.
+  **Pan** places each lane from hard left to hard right. Double-click to
+  center. Center preserves the original level. Hard pan adds 3 dB on the
+  active side to maintain constant power. Mono output, a shared single-voice
+  POST amp, and post-chain Spread use the centered mix and retain pan settings.
+  **M** mutes, **S** solos, and **Ø** reverses polarity. Lane outputs add
+  directly, so two identical lanes at 100% double the signal. **Limiter**
+  caps output peaks after master gain when enabled (off by default).
+  Scroll vertically for additional rows and horizontally for longer chains.
 - **Stereo mode**: channel 0 feeds the Left chain and channel 1 the Right
   chain independently. The Balance trim scales each chain (12 dB opposing)
   before the pan knobs place them with a constant-power law, so a balance

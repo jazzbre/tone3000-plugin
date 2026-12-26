@@ -16,6 +16,8 @@ constexpr int kOuterInset = 4;
 constexpr int kHighlightWidth = 36;
 constexpr int kHighlightHeight = 28;
 constexpr int kGlyph = 12;
+constexpr auto kParallelIcon =
+    R"svg(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 12" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1 6h18M4 6V1h12v5M4 6v5h12V6"/></svg>)svg";
 }  // namespace
 
 class StereoModeToggle::Segment : public Clickable {
@@ -23,7 +25,9 @@ public:
   Segment(const char* svg, float glyphWidth, help::Key helpKey)
       : Clickable({}), svg_(svg), glyphWidth_(glyphWidth) {
     setHelpText(help::text(helpKey));
-    setTitle(helpKey == help::Key::monoMode ? "Mono" : "Stereo");
+    setTitle(helpKey == help::Key::monoMode     ? "Mono"
+             : helpKey == help::Key::stereoMode ? "Stereo"
+                                                : "Parallel");
     setToggleable(true);
     setMouseCursor(juce::MouseCursor::PointingHandCursor);
   }
@@ -48,35 +52,47 @@ private:
 
 StereoModeToggle::StereoModeToggle()
     : mono_(std::make_unique<Segment>(custom_icons::kCircleBold, kGlyph, help::Key::monoMode)),
-      stereo_(std::make_unique<Segment>(custom_icons::kStereoCircles, kGlyph + kGlyph * 0.45f,
-                                        help::Key::stereoMode)) {
-  mono_->onClick = [this] { if (onToggle) onToggle(false); help::announce("Mono selected"); };
-  stereo_->onClick = [this] { if (onToggle) onToggle(true); help::announce("Stereo selected"); };
-  addAndMakeVisible(*mono_);
-  addAndMakeVisible(*stereo_);
-  setStereoEnabled(false);
+      stereo_(std::make_unique<Segment>(custom_icons::kStereoCircles,
+                                        kGlyph + kGlyph * 0.45f,
+                                        help::Key::stereoMode)),
+      parallel_(std::make_unique<Segment>(kParallelIcon, 20, help::Key::parallelMode)) {
+  auto addMode = [this](Segment& segment, ChainMode mode) {
+    segment.onClick = [this, mode, &segment] {
+      if (onToggle) {
+        onToggle(mode);
+      }
+      help::announce(segment.getTitle() + " selected");
+    };
+    addAndMakeVisible(segment);
+  };
+  addMode(*mono_, ChainMode::Mono);
+  addMode(*stereo_, ChainMode::Stereo);
+  addMode(*parallel_, ChainMode::Parallel);
+  setMode(ChainMode::Mono);
   setSize(kWidth, kHeight);
 }
 
 StereoModeToggle::~StereoModeToggle() = default;
 
-void StereoModeToggle::setStereoEnabled(bool enabled) {
-  stereoEnabled_ = enabled;
-  mono_->setSelected(!enabled);
-  stereo_->setSelected(enabled);
+void StereoModeToggle::setMode(ChainMode mode) {
+  mode_ = mode;
+  mono_->setSelected(mode == ChainMode::Mono);
+  stereo_->setSelected(mode == ChainMode::Stereo);
+  parallel_->setSelected(mode == ChainMode::Parallel);
   repaint();
 }
 
 void StereoModeToggle::paint(juce::Graphics& g) {
   const auto box = getLocalBounds().toFloat();
   paint::fill(g, box, kHeight / 2.0f, theme::kSurfaceRaised);
-  const float x = kOuterInset + (stereoEnabled_ ? kHighlightWidth : 0);
+  const float x = kOuterInset + static_cast<float>(mode_) * kHighlightWidth;
   paint::fill(g, {x, 4.0f, static_cast<float>(kHighlightWidth), static_cast<float>(kHighlightHeight)},
               kHighlightHeight / 2.0f, theme::kHighlight);
 }
 
 void StereoModeToggle::resized() {
   mono_->setBounds(kOuterInset, 0, kHighlightWidth, kHeight);
+  parallel_->setBounds(kOuterInset + 2 * kHighlightWidth, 0, kHighlightWidth, kHeight);
   stereo_->setBounds(kOuterInset + kHighlightWidth, 0, kHighlightWidth, kHeight);
 }
 

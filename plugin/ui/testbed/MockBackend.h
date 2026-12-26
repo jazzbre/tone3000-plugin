@@ -68,7 +68,12 @@ public:
   bool clearChainBranch() override;
   bool setChainMerge(const juce::String& side, const std::string& after) override;
   bool clearChainMerge() override;
-  void setStereoMode(bool) override {}
+  bool editParallel(const ParallelEdit&) override { return false; }
+  void setChainMode(ChainMode mode) override {
+    chain_.getDynamicObject()->setProperty("stereoEnabled", mode == ChainMode::Stereo);
+    chain_.getDynamicObject()->setProperty("parallelEnabled", mode == ChainMode::Parallel);
+    bumpChain();
+  }
   void setInputMode(const juce::String& mode) override;
   void setSpreadPre(bool pre) override;
   void setActiveEditChain(const juce::String&) override {}

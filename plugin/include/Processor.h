@@ -18,6 +18,7 @@
 #include "NAM/util.h"
 #include "NAM/wavenet/model.h"
 #include "ChainBlock.h"
+#include "ChainMode.h"
 #include "ChainDomain.h"
 #include "ChainHistory.h"
 #include "AutoOffset.h"
@@ -387,8 +388,11 @@ public:
   void disableAllBlockSpectrums();
 
   // Stereo mode: the Left and Right chains run side by side.
-  void setStereoMode(bool enabled);
-  bool isStereoMode() const { return stereoEnabled.load(); }
+  void setChainMode(ChainMode mode);
+  bool editParallel(const ParallelEdit& edit);
+  void setStereoMode(bool enabled) { setChainMode(enabled ? ChainMode::Stereo : ChainMode::Mono); }
+  bool isParallelMode() const { return chainMode.load() == ChainMode::Parallel; }
+  bool isStereoMode() const { return chainMode.load() == ChainMode::Stereo; }
 
   // Chain routing: the two chains of a stereo rig can share blocks at
   // either end. The shared blocks live in lanes of their own, so the rig is
@@ -479,8 +483,7 @@ public:
   // chain is mono, and the rig both supplies and reproduces two channels.
   // Atomics only, so the audio thread and getChainState can both ask.
   bool dualMonoEngaged() const noexcept {
-    return getInputMode() == InputMode::DualMono &&
-           !stereoEnabled.load(std::memory_order_relaxed) &&
+    return getInputMode() == InputMode::DualMono && !isStereoMode() &&
            stereoInputDetected.load(std::memory_order_relaxed) &&
            stereoOutputDetected.load(std::memory_order_relaxed);
   }
@@ -796,6 +799,30 @@ private:
   // When a NAM follows in a later lane (namFollows) every NAM here is
   // mid-chain and takes the calibrated hand-off, so parallel paths reach
   // the next NAM under the same level convention.
+  juce::AudioBuffer<float> parallelInput, parallelBranch;
+  struct ParallelLane : ParallelMix {
+    int first = 0, end = 0;
+    std::array<juce::LinearSmoothedValue<float>, 2> levels;
+
+    void prepare(double sampleRate) {
+      for (auto& level : levels) {
+        level.reset(sampleRate, 0.02);
+      }
+    }
+  };
+  std::vector<ParallelLane> parallelLanes;
+  std::atomic<bool> parallelLimiter{false};
+  float limiterGain = 1, limiterRelease = 0;
+  std::unique_ptr<ChainBlock> cloneToneBlock(const ChainBlock& original);
+  void alignParallelLanes();
+  void restoreParallelLanes(const juce::ValueTree& snapshot);
+  int parallelNamLimit(const ParallelLane& row) const;
+  void processParallelLanes(juce::AudioBuffer<float>& buffer);
+  void processLaneRange(ChainSide side,
+                        juce::AudioBuffer<float>& buffer,
+                        int first,
+                        int end,
+                        int lastNamIndex);
   void processLane(ChainSide side, juce::AudioBuffer<float>& buffer);
 
   // Run the two chains, Right on an RtWorkerPool thread and Left on the
@@ -1080,7 +1107,7 @@ private:
   Lane& lane(ChainSide side) { return lanes[static_cast<size_t>(laneIndex(side))]; }
   const Lane& lane(ChainSide side) const { return lanes[static_cast<size_t>(laneIndex(side))]; }
 
-  std::atomic<bool> stereoEnabled{false};
+  std::atomic<ChainMode> chainMode{ChainMode::Mono};
   // Which lane loadTone inserts into when the target insert id is stale.
   // Set by the UI when an Add starts; not a view mode.
   ChainSide pendingAddSide{ChainSide::Left};
@@ -1104,7 +1131,7 @@ private:
   SharedLane chainBranch;  // lane(Head)
   SharedLane chainMerge;   // lane(Tail)
   // The chains run through the MergeMixer: merged, in stereo mode.
-  bool mergeMixing() const { return chainMerge.active && stereoEnabled.load(); }
+  bool mergeMixing() const { return chainMerge.active && isStereoMode(); }
   // The gestures behind the public calls: `laneSide` is the shared lane
   // (Head for a branch, Tail for a merge), `shared` its routing state.
   bool setSharedLane(SharedLane& shared, ChainSide laneSide, const juce::String& side,
@@ -1112,7 +1139,7 @@ private:
   bool clearSharedLane(SharedLane& shared, ChainSide laneSide);
   // A branched stereo rig has a single (mono) source: the head runs on one
   // signal, and a stereo feed would silently drop a channel.
-  bool branchNeedsMonoInput() const { return chainBranch.active && stereoEnabled.load(); }
+  bool branchNeedsMonoInput() const { return chainBranch.active && isStereoMode(); }
   // Put the input mode on a definite channel when the rig needs one.
   // (Presets don't carry the input mode, and mono mode takes any feed, so
   // every way into a branched stereo rig calls this.)
@@ -1132,7 +1159,10 @@ private:
   // The index NAMs of `side` have to be ahead of to be mid-chain: past the
   // lane's end when a NAM follows it.
   int midChainLimit(ChainSide side) const {
-    return namFollows(side) ? static_cast<int>(lane(side).size()) : lastNamIndex(lane(side));
+    if (namFollows(side)) {
+      return static_cast<int>(lane(side).size());
+    }
+    return lastNamIndex(lane(side));
   }
   // The merge bus is mono: a loaded, enabled NAM sits in the tail.
   bool mergeTailHasNam() const { return laneHasNam(lane(ChainSide::Tail)); }
@@ -1514,10 +1544,7 @@ private:
   // that idled on a mono rig never resumes with stale history. The loader
   // builds this many voices; the apply path and the helper below enforce it.
   int wantedNamVoices() const noexcept {
-    return !stereoEnabled.load(std::memory_order_relaxed) &&
-                   (getInputMode() == InputMode::DualMono || isSpreadPre())
-               ? 2
-               : 1;
+    return !isStereoMode() && (getInputMode() == InputMode::DualMono || isSpreadPre()) ? 2 : 1;
   }
   // Rebuild (from the in-memory model cache, off-thread) every loaded NAM
   // engine whose voice count differs from wantedNamVoices(). Voices are

@@ -268,6 +268,9 @@ void Knob::mouseDoubleClick(const juce::MouseEvent& e) {
   // A touch double tap resets (see mouseDown); it must not also open the editor.
   if (e.source.isTouch() || !faceBounds().contains(e.getPosition())) return;
   endDrag();
+  if (options_.doubleClickResets && resetToDefault()) {
+    return;
+  }
   openEditor();
 }
 

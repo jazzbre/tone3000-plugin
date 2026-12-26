@@ -4696,6 +4696,22 @@
    "hasDrive": true
   },
   {
+   "id": "main-parallel",
+   "settle": 1600,
+   "section": "main",
+   "title": "Parallel lanes",
+   "chain": {
+    "revision": 1,
+    "parallelEnabled": true,
+    "parallelLanes": [{"gain": 1, "pan": 0.2}, {"gain": 1, "pan": 0.8}, {"gain": 0.5}],
+    "branch": {},
+    "merge": {},
+    "chainHead": [{"blockId": "drive", "kind": "tone", "loaded": true, "tone": {"id": 104, "title": "Green Russian Big Muff + BD-2", "gear": "pedal", "format": "nam", "images": ["https://t3k-fixtures.local/img/pedal-muff"]}}, {"blockId": "pre", "kind": "insert"}],
+    "chainTail": [{"blockId": "post", "kind": "insert"}],
+    "chain": [{"blockId": "lane0-0", "kind": "tone", "loaded": true, "tone": {"id": 101, "title": "'02 Vox AC30/6 Top Boost", "gear": "amp", "format": "nam", "images": ["https://t3k-fixtures.local/img/amp-vox"]}, "parallelLane": 0}, {"blockId": "lane0-1", "kind": "tone", "loaded": true, "tone": {"id": 103, "title": "UK Greenback - Marshall 1960TV 4x12 M201", "gear": "cab", "format": "ir", "images": ["https://t3k-fixtures.local/img/cab-412"]}, "parallelLane": 0}, {"blockId": "insert0", "kind": "insert", "parallelLane": 0}, {"blockId": "lane1-0", "kind": "tone", "loaded": true, "tone": {"id": 102, "title": "Roland JC-40", "gear": "amp", "format": "nam", "images": ["https://t3k-fixtures.local/img/amp-jc40"]}, "parallelLane": 1}, {"blockId": "lane1-1", "kind": "tone", "loaded": true, "tone": {"id": 106, "title": "AMS Neve 88R LB", "gear": "outboard", "format": "ir", "images": ["https://t3k-fixtures.local/img/outboard-neve"]}, "parallelLane": 1}, {"blockId": "insert1", "kind": "insert", "parallelLane": 1}, {"blockId": "lane2-0", "kind": "tone", "loaded": true, "tone": {"id": 105, "title": "Metal 00s - Dual Rectifier Direct", "gear": "amp", "format": "nam", "images": ["https://t3k-fixtures.local/img/amp-recto"]}, "parallelLane": 2}, {"blockId": "insert2", "kind": "insert", "parallelLane": 2}]
+   }
+  },
+  {
    "id": "main-stereo",
    "section": "main",
    "title": "Signal chain - stereo, independent lanes",

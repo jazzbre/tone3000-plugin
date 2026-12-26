@@ -142,8 +142,15 @@ std::string ChainStore::pasteBlock(ChainSide side, int index) {
   return run([&] { return backend_.pasteChainBlock(toString(side), index); });
 }
 
-void ChainStore::setStereoMode(bool enabled) {
-  backend_.setStereoMode(enabled);
+bool ChainStore::editParallel(const ParallelEdit& edit) {
+  if (edit.continuous()) {
+    return backend_.editParallel(edit);
+  }
+  return run([&] { return backend_.editParallel(edit); });
+}
+
+void ChainStore::setChainMode(ChainMode mode) {
+  backend_.setChainMode(mode);
   refresh();
 }
 

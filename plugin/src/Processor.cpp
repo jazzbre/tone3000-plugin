@@ -1004,6 +1004,8 @@ void TONE3000Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
   // session doesn't glide in from the wrong level, and from the tuner mute so
   // a re-prepare while muted (rate / buffer change, device switch) doesn't
   // blast the output for the glide down.
+  limiterRelease = static_cast<float>(1 - std::exp(-1.0 / (0.08 * sampleRate)));
+  limiterGain = 1;
   outputGainSmoother.reset(sampleRate, 0.02);
   outputGainSmoother.setCurrentAndTargetValue(tunerMuteActive() ? 0.0f : mainStageGain(cacheOutputLevel));
 
@@ -1019,9 +1021,9 @@ void TONE3000Processor::prepareToPlay(double sampleRate, int samplesPerBlock) {
       merged = chainMerge.active;
     }
     const bool stereoRig = stereoOutputDetected.load();
-    const auto g = imageStageGains(resolveBusImage(stereoEnabled.load(), merged, dualMonoEngaged(),
-                                                   cacheSpreadEnabled && stereoRig),
-                                   stereoRig);
+    const auto g = imageStageGains(
+        resolveBusImage(isStereoMode(), merged, dualMonoEngaged(), cacheSpreadEnabled && stereoRig),
+        stereoRig);
     for (auto* smoother : {&imageGainLtoL, &imageGainLtoR, &imageGainRtoL, &imageGainRtoR})
       smoother->reset(sampleRate, 0.02);
     imageGainLtoL.setCurrentAndTargetValue(g.lToL);
@@ -1226,18 +1228,84 @@ void TONE3000Processor::updateCachedParameters() {
 // Must be called while holding chainMutex.
 void TONE3000Processor::processLane(ChainSide side, juce::AudioBuffer<float>& buffer) {
   T3K_PROFILE_STAGE("Chain", side == ChainSide::Right ? 1 : 0);
+  if (side == ChainSide::Left && isParallelMode()) {
+    processParallelLanes(buffer);
+    return;
+  }
+  processLaneRange(side, buffer, 0, static_cast<int>(lane(side).size()), midChainLimit(side));
+}
+
+int TONE3000Processor::parallelNamLimit(const ParallelLane& row) const {
+  if (mergeTailHasNam()) {
+    return row.end;
+  }
+  const auto& blocks = lane(ChainSide::Left);
+  for (int index = row.end - 1; index >= row.first; --index) {
+    const auto& block = *blocks[index];
+    if (block.type == ChainBlockType::NAM && block.enabled && block.loaded) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+void TONE3000Processor::processParallelLanes(juce::AudioBuffer<float>& buffer) {
+  const int channels = buffer.getNumChannels();
+  const int frames = buffer.getNumSamples();
+  const auto& blocks = lane(ChainSide::Left);
+  // Both a single-voice POST amp and post-chain Spread read only channel zero.
+  const bool canPan =
+      rtStereoRig && (rtTwoVoices || (!mergeTailHasNam() && !(cacheSpreadEnabled && !rtSpreadPre)));
+  const bool solo = std::any_of(parallelLanes.begin(), parallelLanes.end(), [](const auto& row) {
+    return row.solo && !row.mute && row.first < row.end;
+  });
+  for (int channel = 0; channel < channels; ++channel) {
+    parallelInput.copyFrom(channel, 0, buffer, channel, 0, frames);
+  }
+  buffer.clear();
+  juce::AudioBuffer<float> branch(parallelBranch.getArrayOfWritePointers(), channels, frames);
+  for (auto& row : parallelLanes) {
+    if (row.first == row.end) {
+      continue;
+    }
+    for (int channel = 0; channel < channels; ++channel) {
+      branch.copyFrom(channel, 0, parallelInput, channel, 0, frames);
+    }
+    // Muted lanes still advance model swaps and convolution tails.
+    processLaneRange(ChainSide::Left, branch, row.first, row.end, parallelNamLimit(row));
+    const bool ready =
+        std::all_of(blocks.begin() + row.first, blocks.begin() + row.end,
+                    [](const auto& block) { return block->loaded || !block->enabled; });
+    const bool audible = ready && !row.mute && (!solo || row.solo);
+    const float gain = audible ? (row.invert ? -row.gain : row.gain) : 0.0f;
+    std::array<float, 2> gains{gain, gain};
+    if (canPan && row.pan != 0.5f) {
+      const auto [left, right] = constantPowerPanGains(row.pan);
+      const float scale = gain * std::sqrt(2.0f);
+      gains = {scale * left, scale * right};
+    }
+    for (int channel = 0; channel < channels; ++channel) {
+      auto& level = row.levels[channel];
+      level.setTargetValue(gains[channel]);
+      level.applyGain(branch.getWritePointer(channel), frames);
+      if (ready) {
+        buffer.addFrom(channel, 0, branch, channel, 0, frames);
+      }
+    }
+  }
+}
+
+void TONE3000Processor::processLaneRange(ChainSide side,
+                                         juce::AudioBuffer<float>& buffer,
+                                         int first,
+                                         int end,
+                                         int lastNamIndex) {
   Lane& blocks = lane(side);
-  juce::AudioBuffer<float>& dryScratch = laneDryScratch[static_cast<size_t>(laneIndex(side))];
+  auto& dryScratch = laneDryScratch[static_cast<size_t>(laneIndex(side))];
   const int numSamples = buffer.getNumSamples();
   const int numChannels = buffer.getNumChannels();
 
-  // Blocks ahead of this index have an enabled+loaded NAM downstream. Used twice: a stereo IR
-  // is only worth processing in true stereo when there is no NAM downstream to collapse the
-  // image back to mono, and NAM blocks *before* this index hand off at calibrated output level
-  // (see the post-model gain stage below) while the last one keeps loudness normalization.
-  const int lastNamIndex = midChainLimit(side);
-
-  for (int idx = 0; idx < static_cast<int>(blocks.size()); ++idx) {
+  for (int idx = first; idx < end; ++idx) {
     const auto& block = blocks[idx];
     if (block->type == ChainBlockType::INSERT) {
       continue;  // Insert block is pass-through, no audio effect
@@ -1585,7 +1653,7 @@ bool TONE3000Processor::namFollows(ChainSide side) const {
   switch (side) {
     case ChainSide::Head:
       return laneHasNam(lane(ChainSide::Left)) ||
-             (stereoEnabled.load() && laneHasNam(lane(ChainSide::Right))) || mergeTailHasNam();
+             (isStereoMode() && laneHasNam(lane(ChainSide::Right))) || mergeTailHasNam();
     case ChainSide::Left:
     case ChainSide::Right:
       return mergeTailHasNam();
@@ -1603,6 +1671,11 @@ void TONE3000Processor::prepareChainDomainBuffers() {
     scratch.setSize(2, frames, false, false, true);
     scratch.clear();
   }
+  for (auto& row : parallelLanes) {
+    row.prepare(chainSampleRate());
+  }
+  parallelInput.setSize(2, frames, false, false, true);
+  parallelBranch.setSize(2, frames, false, false, true);
   mergeMixer.prepare(chainSampleRate(), frames);
   mergeMixerSnapPending = true;
   mergeProbeTailScratch.setSize(2, frames, false, false, true);
@@ -1945,9 +2018,8 @@ void TONE3000Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
       buffer.copyFrom(1, 0, buffer, 0, 0, numSamples);
     } else {
       const auto mode = static_cast<InputMode>(inputMode.load());
-      const bool sumToMono =
-          !stereoEnabled.load() &&
-          (mode == InputMode::Stereo || (mode == InputMode::DualMono && !rtDualMono));
+      const bool sumToMono = !isStereoMode() && (mode == InputMode::Stereo ||
+                                                 (mode == InputMode::DualMono && !rtDualMono));
       switch (mode) {
         case InputMode::Left: buffer.copyFrom(1, 0, buffer, 0, 0, numSamples); break;
         case InputMode::Right: buffer.copyFrom(0, 0, buffer, 1, 0, numSamples); break;
@@ -2042,7 +2114,7 @@ void TONE3000Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
   // mirror in the chain-stage loop feeds the probe to the Right lane);
   // losing the mode mid-run cancels (the atomic flip is audio-thread safe).
   // #########################
-  if (autoOffset.state() != AutoOffset::State::Idle && !stereoEnabled.load())
+  if (autoOffset.state() != AutoOffset::State::Idle && !isStereoMode())
     autoOffset.cancel();
   rtMergeProbeBypass = autoOffset.renderProbeInput(buffer.getWritePointer(0), numSamples);
   if (rtMergeProbeBypass && numChannels > 1)
@@ -2075,7 +2147,7 @@ void TONE3000Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     // Stereo chains follow the mode alone: on a mono rig both lanes still
     // run (the Right lane on the scratch channel) and the image stage sums
     // them, so a two-chain rig is heard in full instead of half.
-    rtStereoChains = stereoEnabled.load();
+    rtStereoChains = isStereoMode();
     rtChainChannels = juce::jmin(numChannels, 2);
     rtStereoRig = stereoRig;
     // rtDualMono was resolved up front, with the input fold.
@@ -2235,6 +2307,10 @@ void TONE3000Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
   // meters ride the same pass.
   // ###########
   {
+    const bool limitOutput = isParallelMode() && parallelLimiter.load();
+    if (!limitOutput) {
+      limiterGain = 1;
+    }
     // The tuner mute rides the same glide: only honoured while the tuner is open.
     outputGainSmoother.setTargetValue(tunerMuteActive() ? 0.0f : mainStageGain(cacheOutputLevel));
 
@@ -2242,7 +2318,15 @@ void TONE3000Processor::processBlock(juce::AudioBuffer<float>& buffer, juce::Mid
     auto* l = buffer.getWritePointer(0);
     auto* r = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
     for (int i = 0; i < numSamples; ++i) {
-      const float g = outputGainSmoother.getNextValue();
+      float g = outputGainSmoother.getNextValue();
+      if (limitOutput) {
+        const float peak = g * std::max(std::abs(l[i]), r ? std::abs(r[i]) : 0.0f);
+        limiterGain += (1 - limiterGain) * limiterRelease;
+        if (peak * limiterGain > 0.99f) {
+          limiterGain = 0.99f / peak;
+        }
+        g *= limiterGain;
+      }
       l[i] *= g;
       peakL = std::max(peakL, std::abs(l[i]));
       if (r) {
@@ -2435,7 +2519,7 @@ constexpr float kAutoOffsetSilentMs = 0.05f;
 void TONE3000Processor::startAutoOffset() {
   // Offline renders must never print the probe's silence into the bounce,
   // and the measurement needs two live chains.
-  if (isNonRealtime() || !stereoEnabled.load())
+  if (isNonRealtime() || !isStereoMode())
     return;
   autoOffset.arm();
 }

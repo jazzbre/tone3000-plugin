@@ -70,6 +70,7 @@ public:
     bool labelBright = false;
     // Label above the knob instead of below (chain block trims).
     bool labelOnTop = false;
+    bool doubleClickResets = false;
   };
 
   // Every knob label is 14px in a 17px slot; the editor overflows that slot

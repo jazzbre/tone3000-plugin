@@ -158,6 +158,7 @@ ToneSummary parseTone(const juce::var& v) {
 
 ChainItem parseItem(const juce::var& v) {
   ChainItem item;
+  item.parallelLane = integer(v, "parallelLane");
   item.blockId = str(v, "blockId").toStdString();
   item.isInsert = str(v, "kind", "insert") != "tone";
   if (item.isInsert)
@@ -192,6 +193,13 @@ ChainState ChainState::parse(const juce::var& v) {
   if (v["preset"].isObject())
     s.preset = ActivePreset{str(v["preset"], "id"), str(v["preset"], "name")};
   s.stereoEnabled = boolean(v, "stereoEnabled");
+  s.parallelEnabled = boolean(v, "parallelEnabled");
+  s.parallelLimiter = boolean(v, "parallelLimiter");
+  s.parallelLanes = list<ParallelMix>(v, "parallelLanes", [](const juce::var& row) {
+    return ParallelMix{static_cast<float>(num(row, "gain", 1)), boolean(row, "mute"),
+                       boolean(row, "solo"), boolean(row, "invert"),
+                       static_cast<float>(num(row, "pan", 0.5))};
+  });
   s.activeSide = chainSideFromString(str(v, "activeSide", "left"));
   s.stereoInput = boolean(v, "stereoInput");
   s.stereoOutput = boolean(v, "stereoOutput", true);

@@ -8,7 +8,10 @@
 #include "core/Help.h"
 #include "core/Paint.h"
 #include "core/Theme.h"
+#include "widgets/Knob.h"
 #include "widgets/Popover.h"
+#include "widgets/ChromeTextButton.h"
+#include "widgets/SegmentedText.h"
 
 namespace t3k::ui {
 
@@ -73,6 +76,371 @@ public:
       g.fillRect(juce::Rectangle<float>(x - w / 2, topRow - w / 2, w, bottomRow - topRow + w));
     }
   }
+};
+
+class ChainView::ParallelBoard : public juce::Component, public TileDragHost {
+  using Edit = ParallelEdit;
+  static constexpr int railWidth = 164;
+  static constexpr int gap = 16;
+
+  struct Row : juce::Component {
+    GalleryLane lane;
+    juce::Slider gain;
+    static Knob::Options panOptions() {
+      static const auto scale = [] {
+        auto result = scales::linear(-100, 100, {}, 0);
+        result.format = [](double value) { return scales::pan(value < 0.5).format(value); };
+        return result;
+      }();
+      Knob::Options options;
+      options.label = "Pan";
+      options.size = 28;
+      options.thumb = Knob::Thumb::secondary;
+      options.variant = Knob::Variant::bipolar;
+      options.scale = &scale;
+      options.defaultValue = 0.5f;
+      options.doubleClickResets = true;
+      return options;
+    }
+    Knob pan{panOptions()};
+    SegmentedText buttons{
+        {{"M", "Mute this lane.", nullptr, 0},
+         {"S", "Solo this lane.", nullptr, 0},
+         {juce::String::fromUTF8("\xC3\x98"), "Invert lane polarity.", nullptr, 0}},
+        SegmentedText::armed()};
+    ChromeIconButton copy{Icon::Copy, ChromeIconButton::Tone::plain, help::Key::copyBlock};
+    ChromeIconButton remove{Icon::Trash2, ChromeIconButton::Tone::plain, help::Key::removeBlock};
+    int number;
+    int offset = 0;
+    std::vector<ChainItem> items;
+
+    Row(ParallelBoard& board, int index)
+        : lane(board.owner_.services_, ChainSide::left), number(index) {
+      board.wire(lane);
+      lane.setTitle("Lane " + juce::String(index + 1));
+      lane.onPaste = [&board, this](int slot) {
+        board.owner_.services_.chain.pasteBlock(ChainSide::left, offset + slot);
+      };
+      addAndMakeVisible(gain);
+      gain.setTitle(lane.getTitle() + " gain");
+      gain.setSliderStyle(juce::Slider::LinearHorizontal);
+      gain.setRange(0, 200, 0.1);
+      gain.setDoubleClickReturnValue(true, 100);
+      gain.setTextValueSuffix("%");
+      gain.setTextBoxStyle(juce::Slider::TextBoxRight, false, 60, 22);
+      gain.setScrollWheelEnabled(false);
+      gain.setViewportIgnoreDragFlag(true);
+      gain.setColour(juce::Slider::trackColourId, theme::kBrandYellow);
+      gain.setColour(juce::Slider::thumbColourId, theme::kWhite);
+      gain.setColour(juce::Slider::textBoxOutlineColourId, juce::Colours::transparentBlack);
+      gain.onValueChange = [&board, this] {
+        board.edit({Edit::Gain, number, static_cast<float>(gain.getValue() / 100)});
+      };
+      addAndMakeVisible(pan);
+      pan.setTitle(lane.getTitle() + " pan");
+      pan.onChange = [&board, this](float value) { board.edit({Edit::Pan, number, value}); };
+      addAndMakeVisible(buttons);
+      buttons.onCellClick = [&board, this](int cell) {
+        constexpr Edit::Action actions[]{Edit::Mute, Edit::Solo, Edit::Invert};
+        board.edit({actions[cell], number, buttons.isOn(cell) ? 0.0f : 1.0f});
+      };
+      addAndMakeVisible(copy);
+      addAndMakeVisible(remove);
+      copy.setTitle("Duplicate " + lane.getTitle());
+      copy.setHelpText("Duplicate this lane and its settings.");
+      remove.setTitle("Remove " + lane.getTitle());
+      remove.setHelpText("Remove this lane. Undo restores it.");
+      copy.onClick = [&board, index] { board.edit({Edit::Duplicate, index}); };
+      remove.onClick = [safe = juce::Component::SafePointer<ParallelBoard>(&board), index] {
+        juce::MessageManager::callAsync([safe, index] {
+          if (safe != nullptr) {
+            safe->edit({Edit::Remove, index});
+          }
+        });
+      };
+    }
+
+    void sync(const ParallelMix& mix, bool removable) {
+      if (!gain.isMouseButtonDown()) {
+        gain.setValue(100 * mix.gain, juce::dontSendNotification);
+      }
+      pan.setValue(mix.pan);
+      buttons.setOn(0, mix.mute);
+      buttons.setOn(1, mix.solo);
+      buttons.setOn(2, mix.invert);
+      remove.setEnabled(removable);
+    }
+
+    void resized() override {
+      const int y = getHeight() / 2;
+      buttons.setTopRightPosition(getWidth() - 6, y - 37);
+      gain.setBounds(0, y - 13, getWidth() - 44, 26);
+      pan.setBounds(getWidth() - 44, y - 13, 44, Knob::heightFor(pan.knobSize()));
+      for (auto* child : gain.getChildren()) {
+        child->setTitle(gain.getTitle());
+      }
+      copy.setTopLeftPosition(6, y + 16);
+      remove.setTopLeftPosition(38, y + 16);
+    }
+
+    void paint(juce::Graphics& graphics) override {
+      const int y = getHeight() / 2;
+      paint::text(graphics, "LANE " + juce::String(number + 1), {6, y - 37, 68, 20},
+                  Fonts::mono(12), theme::kWhite);
+    }
+  };
+
+  struct Canvas : juce::Component {
+    std::function<void(juce::Graphics&)> draw;
+    void paint(juce::Graphics& graphics) override { draw(graphics); }
+  };
+
+public:
+  explicit ParallelBoard(ChainView& owner)
+      : owner_(owner),
+        pre_(owner.services_, ChainSide::head),
+        post_(owner.services_, ChainSide::tail) {
+    addAndMakeVisible(view_);
+    view_.setViewedComponent(&canvas_, false);
+    view_.setWantsKeyboardFocus(false);
+    for (auto* bar : {&view_.getHorizontalScrollBar(), &view_.getVerticalScrollBar()}) {
+      bar->setColour(juce::ScrollBar::thumbColourId, theme::kHighlight);
+    }
+    view_.setScrollBarsShown(true, true);
+    view_.setScrollBarThickness(9);
+    view_.setScrollOnDragMode(juce::Viewport::ScrollOnDragMode::all);
+    canvas_.draw = [this](juce::Graphics& graphics) { drawRails(graphics); };
+    wire(pre_);
+    wire(post_);
+    addAndMakeVisible(add_);
+    add_.setHelpText("Add a parallel lane at 100% gain.");
+    add_.onClick = [this] { edit({Edit::Add}); };
+    addAndMakeVisible(limiter_);
+    limiter_.setHelpText("Limit output peaks after the master gain.");
+    limiter_.setToggleable(true);
+    limiter_.onClick = [this] { edit({Edit::Limiter, 0, limiter_.isArmed() ? 0.0f : 1.0f}); };
+  }
+
+  void sync(const ChainState& state) {
+    if (ghost_) {
+      return;
+    }
+    limiter_.setArmed(state.parallelLimiter);
+    const int count = static_cast<int>(state.parallelLanes.size());
+    while (static_cast<int>(rows_.size()) < count) {
+      auto& row = rows_.emplace_back(std::make_unique<Row>(*this, static_cast<int>(rows_.size())));
+      canvas_.addAndMakeVisible(*row);
+    }
+    rows_.resize(count);
+    for (auto& row : rows_) {
+      row->items.clear();
+      row->sync(state.parallelLanes[row->number], count > 1);
+    }
+    for (const auto& item : state.chain) {
+      if (juce::isPositiveAndBelow(item.parallelLane, count)) {
+        rows_[item.parallelLane]->items.push_back(item);
+      }
+    }
+    layout();
+  }
+
+  void resized() override {
+    auto bounds = getLocalBounds();
+    auto toolbar = bounds.removeFromTop(30);
+    add_.setTopLeftPosition(6, 3);
+    limiter_.setTopRightPosition(toolbar.getRight() - 8, 3);
+    view_.setBounds(bounds);
+    layout();
+  }
+
+  void paint(juce::Graphics& graphics) override {
+    paint::text(graphics, "PARALLEL", {0, 2, getWidth(), 22}, Fonts::mono(13), theme::kMuted,
+                juce::Justification::centred);
+  }
+
+  void focus(const std::string& id) {
+    for (auto* lane : lanes_) {
+      if (auto* tile = lane->tileFor(id)) {
+        tile->grabKeyboardFocus();
+        return;
+      }
+    }
+    add_.grabKeyboardFocus();
+  }
+
+  void tileDragStart(GalleryTile& tile, const juce::MouseEvent& event) override {
+    if (dynamic_cast<AddTile*>(&tile)) {
+      return;
+    }
+    moving_ = tile.blockId();
+    ghost_ = std::make_unique<Ghost>(tile.createComponentSnapshot(tile.getLocalBounds()));
+    addAndMakeVisible(*ghost_);
+    tileDragMove(event);
+  }
+
+  void tileDragMove(const juce::MouseEvent& event) override {
+    if (!ghost_) {
+      return;
+    }
+    const auto point = event.getEventRelativeTo(this).getPosition();
+    ghost_->setCentrePosition(point);
+    const auto local = point - view_.getPosition();
+    view_.autoScroll(local.x, local.y, 26, 16);
+    const auto position = canvas_.getLocalPoint(this, point);
+    drop_.reset();
+    for (auto* lane : lanes_) {
+      const auto bounds = lane->getBounds();
+      if (lane->items().empty() || !bounds.expanded(gap / 2).contains(position)) {
+        continue;
+      }
+      const int slot = juce::jlimit(0, static_cast<int>(lane->items().size()) - 1,
+                                    (position.x - bounds.getX() + tile_ / 2 + gallery::kTileGap) /
+                                        (tile_ + gallery::kTileGap));
+      const int row = lane == &pre_    ? Edit::head
+                      : lane == &post_ ? Edit::tail
+                                       : lane->items().front().parallelLane;
+      drop_ = Edit{Edit::Move, row, 0, moving_, slot};
+      marker_ = {bounds.getX() + gallery::tileX(slot, tile_) - 8, bounds.getY(), 3, tile_};
+      break;
+    }
+    canvas_.repaint();
+  }
+
+  void tileDragEnd(const juce::MouseEvent&) override {
+    if (!ghost_) {
+      return;
+    }
+    ghost_.reset();
+    auto drop = std::exchange(drop_, std::nullopt);
+    if (drop) {
+      edit(*drop);
+    }
+    sync(owner_.services_.chain.state());
+  }
+
+  bool tileKey(GalleryTile&, const juce::KeyPress& key) override {
+    if (key == juce::KeyPress::escapeKey && ghost_) {
+      drop_.reset();
+      ghost_.reset();
+      sync(owner_.services_.chain.state());
+      return true;
+    }
+    return false;
+  }
+
+private:
+  void edit(const Edit& change) {
+    if (owner_.services_.chain.editParallel(change) &&
+        (change.action == Edit::Add || change.action == Edit::Duplicate)) {
+      view_.setViewPosition(0, canvas_.getHeight());
+    }
+  }
+
+  void wire(GalleryLane& lane) {
+    canvas_.addAndMakeVisible(lane);
+    lane.setRailEnds(lane.side() != ChainSide::head, lane.side() != ChainSide::tail);
+    lane.onOpen = [this](const std::string& id) {
+      if (owner_.onOpenBlock) {
+        owner_.onOpenBlock(id);
+      }
+    };
+    lane.onSwap = lane.onAdd = [this, side = lane.side()](const std::string& id) {
+      if (owner_.onSelectTone) {
+        owner_.onSelectTone(side, id);
+      }
+    };
+    lane.onPaste = [this, side = lane.side()](int index) {
+      owner_.services_.chain.pasteBlock(side, index);
+    };
+  }
+
+  void layout() {
+    if (rows_.empty() || view_.getHeight() <= 0) {
+      return;
+    }
+    const auto& state = owner_.services_.chain.state();
+    const int count = static_cast<int>(rows_.size());
+    const int visible = std::min(count, 3);
+    int longest = 1;
+    for (const auto& row : rows_) {
+      longest = std::max(longest, static_cast<int>(row->items.size()));
+    }
+    const int columns = longest + static_cast<int>(state.chainHead.size() + state.chainTail.size());
+    const int available = view_.getWidth() - railWidth - 28 - (count > 3 ? 10 : 0) -
+                          2 * gallery::kJunctionGap - (columns - 3) * gallery::kTileGap;
+    const int rowHeight = (view_.getHeight() - 10 - (visible - 1) * gap) / visible;
+    tile_ = juce::jlimit(86, gallery::kStereoTileSize, std::min(rowHeight, available / columns));
+    const int pitch = std::max(tile_, rowHeight) + gap;
+    const int height = std::max(view_.getHeight() - 10, count * pitch - gap);
+    const int top = (height - (count - 1) * pitch - tile_) / 2;
+    const int middle = (height - tile_) / 2;
+    lanes_.clear();
+    auto place = [&](GalleryLane& lane, const auto& items, int x, int y) {
+      lane.setItems(items, tile_);
+      lane.setCanPaste(state.canPasteBlock);
+      lane.setTopLeftPosition(x, y);
+      lanes_.push_back(&lane);
+    };
+    place(pre_, state.chainHead, railWidth + 12, middle);
+    const int start = pre_.getRight() + gallery::kJunctionGap;
+    int end = start, offset = 0;
+    for (auto& row : rows_) {
+      const int y = top + row->number * pitch;
+      row->setBounds(0, y, railWidth, tile_);
+      row->offset = offset;
+      offset += static_cast<int>(row->items.size());
+      place(row->lane, row->items, start, y);
+      end = std::max(end, row->lane.getRight());
+    }
+    place(post_, state.chainTail, end + gallery::kJunctionGap, middle);
+    canvas_.setSize(post_.getRight() + 16, height);
+    canvas_.repaint();
+  }
+
+  void drawRails(juce::Graphics& graphics) {
+    if (rows_.empty()) {
+      return;
+    }
+    const int split = pre_.getRight() + gallery::kTileGap;
+    const int join = post_.getX() - gallery::kTileGap;
+    const int first = rows_.front()->lane.getBounds().getCentreY();
+    const int last = rows_.back()->lane.getBounds().getCentreY();
+    graphics.setColour(theme::kWhite);
+    for (const int x : {split, join}) {
+      graphics.fillRect(x - 1, first, 2, last - first);
+    }
+    for (const auto& row : rows_) {
+      const int y = row->lane.getBounds().getCentreY();
+      graphics.fillRect(split, y - 1, gallery::kTileGap, 2);
+      graphics.fillRect(row->lane.getRight(), y - 1, join - row->lane.getRight(), 2);
+    }
+    const int y = pre_.getBounds().getCentreY();
+    graphics.fillRect(pre_.getRight(), y - 1, gallery::kTileGap, 2);
+    graphics.fillRect(join, y - 1, gallery::kTileGap, 2);
+    for (auto* lane : {&pre_, &post_}) {
+      paint::text(graphics, lane == &pre_ ? "PRE" : "POST",
+                  {lane->getX(), lane->getY() - 22, tile_, 20}, Fonts::mono(12), theme::kMuted,
+                  juce::Justification::centred);
+    }
+    if (drop_) {
+      graphics.setColour(theme::kBrandYellow);
+      graphics.fillRect(marker_);
+    }
+  }
+
+  ChainView& owner_;
+  Canvas canvas_;
+  juce::Viewport view_;
+  GalleryLane pre_, post_;
+  std::vector<std::unique_ptr<Row>> rows_;
+  std::vector<GalleryLane*> lanes_;
+  ChromeTextButton add_{"+ LANE", help::Key::parallelMode};
+  ChromeTextButton limiter_{"LIMITER", help::Key::parallelMode};
+  int tile_ = 0;
+  std::string moving_;
+  std::optional<Edit> drop_;
+  juce::Rectangle<int> marker_;
+  std::unique_ptr<Ghost> ghost_;
 };
 
 ChainView::ChainView(Services& services)
@@ -145,6 +513,25 @@ void ChainView::chainChanged(const ChainState&) { syncFromNative(); }
 // drag is in flight.
 void ChainView::syncFromNative() {
   const auto& state = services_.chain.state();
+  if (state.parallelEnabled) {
+    if (!parallel_) {
+      if (dragging_) {
+        finishSort();
+      }
+      rail_.setVisible(false);
+      scroller_->setVisible(false);
+      parallel_ = std::make_unique<ParallelBoard>(*this);
+      addAndMakeVisible(*parallel_);
+      resized();
+    }
+    parallel_->sync(state);
+    return;
+  }
+  if (parallel_) {
+    parallel_.reset();
+    scroller_->setVisible(true);
+    resized();
+  }
   for (const auto side : kChainSides) native_.of(side) = state.lane(side);
   if (rail_.isVisible() != stereo()) {
     // The rail takes (or frees) its column, so the scroller has to move too.
@@ -237,6 +624,10 @@ void ChainView::focusRouting(const Junction& point, const std::vector<std::strin
 }
 
 void ChainView::focusTile(const std::string& blockId) {
+  if (parallel_) {
+    parallel_->focus(blockId);
+    return;
+  }
   GalleryTile* tile = nullptr;
   if (const auto side = lanes_.sideOf(blockId)) tile = lane(*side).tileFor(blockId);
   if (tile != nullptr && tile->isShowing()) tile->grabKeyboardFocus();
@@ -283,6 +674,10 @@ const ChainItem* ChainView::Lanes::find(ChainSide side, const std::string& id) c
 // PluginRoot::setStretch) centres the lanes in the extra room (layoutColumn)
 // while the title keeps its place under the header.
 void ChainView::resized() {
+  if (parallel_) {
+    parallel_->setBounds(getLocalBounds().reduced(kPadX, 8));
+    return;
+  }
   auto area = getLocalBounds().reduced(kPadX, kPadY);
   if (stereo()) rail_.setBounds(area.removeFromLeft(StereoPanRail::kWidth).withSizeKeepingCentre(
       StereoPanRail::kWidth, rail_.getHeight()));
@@ -370,7 +765,9 @@ void ChainView::returnToGallery() {
 }
 
 void ChainView::paint(juce::Graphics& g) {
-  if (stereo()) return;
+  if (stereo() || parallel_) {
+    return;
+  }
   // Mono-only section title in the top-left dead space, aligned with the
   // first tile (the lane's edge-fade inset).
   const auto font = Fonts::mono(kTitleSize);
@@ -381,6 +778,9 @@ void ChainView::paint(juce::Graphics& g) {
 
 // Fade the lanes out under the gutters as they scroll.
 void ChainView::paintOverChildren(juce::Graphics& g) {
+  if (parallel_) {
+    return;
+  }
   paint::edgeFades(g, scroller_->getBounds().toFloat(), gallery::kEdgeFadeWidth, juce::Colours::black);
 }
 

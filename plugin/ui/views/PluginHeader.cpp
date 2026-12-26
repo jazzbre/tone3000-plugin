@@ -39,8 +39,10 @@ PluginHeader::PluginHeader(Services& services)
   addAndMakeVisible(*logo_);
   addAndMakeVisible(presetBar_);
 
-  stereo_.onToggle = [this](bool stereo) {
-    if (onStereoToggle) onStereoToggle(stereo);
+  stereo_.onToggle = [this](ChainMode mode) {
+    if (onModeChange) {
+      onModeChange(mode);
+    }
   };
   tools_.addAndMakeVisible(stereo_);
 
@@ -116,7 +118,9 @@ void PluginHeader::setTunerShown(bool shown) {
 void PluginHeader::chainChanged(const ChainState& state) {
   undo_.setEnabled(state.canUndo);
   redo_.setEnabled(state.canRedo);
-  stereo_.setStereoEnabled(state.stereoEnabled);
+  stereo_.setMode(state.parallelEnabled ? ChainMode::Parallel
+                  : state.stereoEnabled ? ChainMode::Stereo
+                                        : ChainMode::Mono);
 }
 
 void PluginHeader::paint(juce::Graphics& g) {

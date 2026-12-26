@@ -58,7 +58,8 @@ public:
   std::string duplicateBlock(const std::string& sourceBlockId, ChainSide side, int index);
   bool copyBlock(const std::string& blockId);
   std::string pasteBlock(ChainSide side, int index);
-  void setStereoMode(bool enabled);
+  bool editParallel(const ParallelEdit& edit);
+  void setChainMode(ChainMode mode);
   void setInputMode(InputMode mode);
   void setSpreadPre(bool pre);
   bool setBlockSlimSize(const std::string& blockId, double slimSize);

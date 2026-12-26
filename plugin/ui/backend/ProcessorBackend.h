@@ -50,7 +50,8 @@ public:
   bool clearChainBranch() override;
   bool setChainMerge(const juce::String& side, const std::string& afterBlockId) override;
   bool clearChainMerge() override;
-  void setStereoMode(bool enabled) override;
+  bool editParallel(const ParallelEdit& edit) override;
+  void setChainMode(ChainMode mode) override;
   void setInputMode(const juce::String& mode) override;
   void setSpreadPre(bool pre) override;
   void setActiveEditChain(const juce::String& side) override;

@@ -484,4 +484,174 @@ TEST(ChainBranchTest, SurvivesStateSaveRestore) {
   EXPECT_EQ(laneOf(restored, "chainRight"), (Ids{"blk-r", "+", "+", "+"}));
 }
 
+TEST(ParallelAmpTest, MigratesWeightedAmpsAndKeepsSharedBlocks) {
+  ChainTestProcessor proc;
+  proc.setPlayConfigDetails(2, 2, kFs, kBlock);
+  proc.prepareToPlay(kFs, kBlock);
+  juce::ValueTree snapshot("ChainSnapshot"), blocks("ChainBlocks");
+  snapshot.setProperty("parallelEnabled", true, nullptr);
+  blocks.appendChild(makeIrBlockTree("pre", 1, 101), nullptr);
+  for (int index = 0; index < 2; ++index) {
+    auto amp = makeNamBlockTree("amp" + juce::String(index), index + 2, index + 102);
+    amp.setProperty("parallelWeight", index == 0 ? 3.0f : 1.0f, nullptr);
+    blocks.appendChild(amp, nullptr);
+  }
+  blocks.appendChild(makeIrBlockTree("post", 4, 104), nullptr);
+  snapshot.appendChild(blocks, nullptr);
+  proc.restoreFromTree(snapshot);
+  ASSERT_TRUE(waitForChainLoaded(proc));
+  using E = ParallelEdit;
+  ASSERT_TRUE(proc.editParallel({E::Move, E::tail, 0, "post", 0}));
+  const auto state = proc.getChainState(-1);
+  EXPECT_EQ(laneOf(state, "chainHead"), (Ids{"pre", "+"}));
+  EXPECT_EQ(laneOf(state, "chain"), (Ids{"amp0", "+", "amp1", "+"}));
+  EXPECT_EQ(laneOf(state, "chainTail"), (Ids{"post", "+"}));
+  const auto& rows = *state["parallelLanes"].getArray();
+  ASSERT_EQ(rows.size(), 2);
+  EXPECT_FLOAT_EQ(static_cast<float>(rows[0]["pan"]), 0.5f);
+  EXPECT_FLOAT_EQ(static_cast<float>(rows[0]["gain"]), 0.75f);
+  EXPECT_FLOAT_EQ(static_cast<float>(rows[1]["gain"]), 0.25f);
+  ASSERT_TRUE(proc.editParallel({E::Move, 0, 0, "amp1", 1}));
+  ASSERT_TRUE(proc.editParallel({E::Gain, 0, 1}));
+  const auto input = makeNoise(160 * kBlock, 233, 0.1f);
+  const auto output = processStereo(proc, input).first;
+  letAudioGoIdle();
+  proc.setChainMode(ChainMode::Mono);
+  const auto reference = processStereo(proc, input).first;
+  EXPECT_LT(settledMaxChannelDiff(output, reference), 1e-4f);
+}
+
+TEST(ParallelAmpTest, PanKeepsCenterLevelAndFoldsToMono) {
+  ChainTestProcessor proc;
+  proc.setPlayConfigDetails(2, 2, kFs, kBlock);
+  proc.prepareToPlay(kFs, kBlock);
+  juce::ValueTree snapshot("ChainSnapshot"), blocks("ChainBlocks");
+  blocks.appendChild(makeNamBlockTree("amp", 1, 100), nullptr);
+  snapshot.appendChild(blocks, nullptr);
+  proc.restoreFromTree(snapshot);
+  ASSERT_TRUE(waitForChainLoaded(proc));
+  const auto input = makeNoise(160 * kBlock, 177, 0.1f);
+  const auto reference = processStereo(proc, input).first;
+  const std::vector<float> silence(input.size());
+  ASSERT_GT(settledMaxChannelDiff(reference, silence), 0.001f);
+  letAudioGoIdle();
+  proc.setChainMode(ChainMode::Parallel);
+  const auto center = processStereo(proc, input);
+  EXPECT_LT(settledMaxChannelDiff(center.first, reference), 1e-4f);
+  EXPECT_LT(settledMaxChannelDiff(center.second, reference), 1e-4f);
+  auto hard = reference;
+  for (auto& sample : hard) {
+    sample *= std::sqrt(2.0f);
+  }
+  using E = ParallelEdit;
+  ASSERT_TRUE(proc.editParallel({E::Pan, 0, 0}));
+  const auto left = processStereo(proc, input);
+  EXPECT_LT(settledMaxChannelDiff(left.first, hard), 1e-4f);
+  EXPECT_LT(settledMaxChannelDiff(left.second, silence), 1e-5f);
+  ASSERT_TRUE(proc.editParallel({E::Pan, 0, 1}));
+  const auto right = processStereo(proc, input);
+  EXPECT_LT(settledMaxChannelDiff(right.first, silence), 1e-5f);
+  EXPECT_LT(settledMaxChannelDiff(right.second, hard), 1e-4f);
+
+  juce::MemoryBlock saved;
+  proc.getStateInformation(saved);
+  ChainTestProcessor mono;
+  mono.setPlayConfigDetails(1, 1, kFs, kBlock);
+  mono.prepareToPlay(kFs, kBlock);
+  mono.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+  ASSERT_TRUE(waitForChainLoaded(mono));
+  const auto state = mono.getChainState(-1);
+  EXPECT_FLOAT_EQ(static_cast<float>((*state["parallelLanes"].getArray())[0]["pan"]), 1.0f);
+  auto output = input;
+  juce::MidiBuffer midi;
+  for (size_t offset = 0; offset < output.size(); offset += kBlock) {
+    auto* samples = output.data() + offset;
+    juce::AudioBuffer<float> buffer(&samples, 1, kBlock);
+    mono.processBlock(buffer, midi);
+  }
+  EXPECT_LT(settledMaxChannelDiff(output, reference), 1e-4f);
+}
+
+TEST(ParallelAmpTest, ThreeAmpsWithIndependentCabsAndMixControls) {
+  ChainTestProcessor proc;
+  proc.setPlayConfigDetails(2, 2, kFs, kBlock);
+  proc.prepareToPlay(kFs, kBlock);
+  juce::ValueTree snapshot("ChainSnapshot"), blocks("ChainBlocks");
+  for (int index = 0; index < 3; ++index) {
+    blocks.appendChild(makeNamBlockTree("amp" + juce::String(index), index + 1, 100 + index),
+                       nullptr);
+    blocks.appendChild(makeIrBlockTree("cab" + juce::String(index), index + 4, 200 + index),
+                       nullptr);
+  }
+  snapshot.appendChild(blocks, nullptr);
+  proc.restoreFromTree(snapshot);
+  ASSERT_TRUE(waitForChainLoaded(proc));
+  proc.setChainMode(ChainMode::Parallel);
+  ASSERT_TRUE(proc.undoChain());
+  EXPECT_FALSE(proc.isParallelMode());
+  ASSERT_TRUE(proc.redoChain());
+  EXPECT_TRUE(proc.isParallelMode());
+  EXPECT_FALSE(proc.isStereoMode());
+  using E = ParallelEdit;
+  ASSERT_TRUE(proc.editParallel({E::Add}));
+  for (int index = 1; index <= 2; ++index) {
+    ASSERT_TRUE(proc.editParallel({E::Move, index, 0, "amp" + std::to_string(index), 0}));
+    ASSERT_TRUE(proc.editParallel({E::Move, index, 0, "cab" + std::to_string(index), 1}));
+  }
+  ASSERT_TRUE(proc.editParallel({E::Gain, 2, 0.5f}));
+  const auto state = proc.getChainState(-1);
+  const auto& rows = *state["parallelLanes"].getArray();
+  ASSERT_EQ(rows.size(), 3);
+  EXPECT_EQ(static_cast<float>(rows[0]["gain"]), 1);
+  EXPECT_EQ(static_cast<float>(rows[1]["gain"]), 1);
+  EXPECT_EQ(static_cast<float>(rows[2]["gain"]), 0.5f);
+
+  juce::MemoryBlock saved;
+  proc.getStateInformation(saved);
+  ChainTestProcessor restored;
+  restored.setPlayConfigDetails(2, 2, kFs, kBlock);
+  restored.prepareToPlay(kFs, kBlock);
+  restored.setStateInformation(saved.getData(), static_cast<int>(saved.getSize()));
+  ASSERT_TRUE(waitForChainLoaded(restored));
+  EXPECT_TRUE(restored.isParallelMode());
+  const auto input = makeNoise(160 * kBlock, 177, 0.1f);
+  const auto reference = runAmpIrSetup(false, "cab-ir-test.wav", input).first;
+  auto expected = reference;
+  for (auto& sample : expected) {
+    sample *= 2.5f;
+  }
+  EXPECT_LT(settledMaxChannelDiff(processStereo(restored, input).first, expected), 1e-4f);
+  ASSERT_TRUE(restored.editParallel({E::Pan, 0, 0}));
+  ASSERT_TRUE(restored.editParallel({E::Pan, 2, 1}));
+  const auto panned = processStereo(restored, input);
+  auto expectedRight = reference;
+  for (size_t sample = 0; sample < reference.size(); ++sample) {
+    expected[sample] = reference[sample] * (1.0f + std::sqrt(2.0f));
+    expectedRight[sample] *= 1.0f + std::sqrt(0.5f);
+  }
+  EXPECT_LT(settledMaxChannelDiff(panned.first, expected), 1e-4f);
+  EXPECT_LT(settledMaxChannelDiff(panned.second, expectedRight), 1e-4f);
+  ASSERT_TRUE(restored.editParallel({E::Pan, 0, 0.5f}));
+  ASSERT_TRUE(restored.editParallel({E::Mute, 2, 1}));
+  ASSERT_TRUE(restored.editParallel({E::Invert, 1, 1}));
+  const std::vector<float> silence(input.size());
+  EXPECT_LT(settledMaxChannelDiff(processStereo(restored, input).first, silence), 1e-5f);
+  ASSERT_TRUE(restored.editParallel({E::Solo, 0, 1}));
+  EXPECT_LT(settledMaxChannelDiff(processStereo(restored, input).first, reference), 1e-4f);
+  ASSERT_TRUE(restored.editParallel({E::Gain, 0, 2}));
+  ASSERT_TRUE(restored.editParallel({E::Limiter, 0, 1}));
+  const auto limited = processStereo(restored, input).first;
+  for (const auto sample : limited) {
+    ASSERT_LE(std::abs(sample), 0.99001f);
+  }
+  letAudioGoIdle();
+  ASSERT_TRUE(restored.editParallel({E::Duplicate, 0}));
+  ASSERT_TRUE(waitForChainLoaded(restored));
+  EXPECT_EQ(restored.getChainState(-1)["parallelLanes"].getArray()->size(), 4);
+  ASSERT_TRUE(restored.editParallel({E::Remove, 1}));
+  EXPECT_EQ(restored.getChainState(-1)["parallelLanes"].getArray()->size(), 3);
+  ASSERT_TRUE(restored.undoChain());
+  EXPECT_EQ(restored.getChainState(-1)["parallelLanes"].getArray()->size(), 4);
+}
+
 }  // namespace

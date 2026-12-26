@@ -10,6 +10,7 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include "../../include/ChainMode.h"
 #include <string>
 #include <vector>
 
@@ -71,7 +72,8 @@ public:
   virtual bool clearChainBranch() = 0;
   virtual bool setChainMerge(const juce::String& side, const std::string& afterBlockId) = 0;
   virtual bool clearChainMerge() = 0;
-  virtual void setStereoMode(bool enabled) = 0;
+  virtual bool editParallel(const ParallelEdit& edit) = 0;
+  virtual void setChainMode(ChainMode mode) = 0;
   virtual void setInputMode(const juce::String& mode) = 0;
   // Spread before the chain (true) or after it (see Processor.h, setSpreadPre).
   virtual void setSpreadPre(bool pre) = 0;

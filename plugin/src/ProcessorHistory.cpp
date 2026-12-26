@@ -16,7 +16,24 @@
 
 juce::ValueTree TONE3000Processor::captureChainSnapshot(bool includeModelData) const {
   juce::ValueTree snapshot("ChainSnapshot");
-  snapshot.setProperty("stereoEnabled", stereoEnabled.load(), nullptr);
+  snapshot.setProperty("stereoEnabled", isStereoMode(), nullptr);
+  if (isParallelMode()) {
+    snapshot.setProperty("parallelEnabled", true, nullptr);
+  }
+  if (!parallelLanes.empty()) {
+    juce::ValueTree mixer("ParallelLanes");
+    mixer.setProperty("limiter", parallelLimiter.load(), nullptr);
+    for (const auto& mix : parallelLanes) {
+      juce::ValueTree row("Lane");
+      row.setProperty("gain", mix.gain, nullptr);
+      row.setProperty("pan", mix.pan, nullptr);
+      row.setProperty("mute", mix.mute, nullptr);
+      row.setProperty("solo", mix.solo, nullptr);
+      row.setProperty("invert", mix.invert, nullptr);
+      mixer.appendChild(row, nullptr);
+    }
+    snapshot.appendChild(mixer, nullptr);
+  }
   // The routing travels with the chains (undo, presets, DAW state all share
   // this shape; ChainSnapshotMigration.h documents it and converts older
   // ones). A routing writes its flag, its home chain and its shared lane,
@@ -32,9 +49,9 @@ juce::ValueTree TONE3000Processor::captureChainSnapshot(bool includeModelData) c
     snapshot.setProperty("mergeSide", chainSideName(chainMerge.home), nullptr);
   }
   for (const ChainSide side : kChainSides) {
-    if ((side == ChainSide::Head && !chainBranch.active) ||
-        (side == ChainSide::Tail && !chainMerge.active))
+    if (side != ChainSide::Right && !laneLive(side)) {
       continue;
+    }
     juce::ValueTree tree(chainSideTreeName(side));
     serializeChainToTree(lane(side), tree, includeModelData);
     snapshot.appendChild(tree, nullptr);
@@ -228,6 +245,66 @@ void TONE3000Processor::reconcileChainFromTree(const juce::ValueTree& chainState
   // single insert get padded there.
 }
 
+void TONE3000Processor::restoreParallelLanes(const juce::ValueTree& snapshot) {
+  parallelLanes.clear();
+  const auto mixer = snapshot.getChildWithName("ParallelLanes");
+  parallelLimiter.store(static_cast<bool>(mixer.getProperty("limiter", false)));
+  for (const auto& saved : mixer) {
+    auto& row = parallelLanes.emplace_back();
+    const float gain = static_cast<float>(saved.getProperty("gain", 1.0f));
+    row.gain = std::isfinite(gain) ? juce::jlimit(0.0f, 2.0f, gain) : 1.0f;
+    const float pan = static_cast<float>(saved.getProperty("pan", 0.5f));
+    row.pan = std::isfinite(pan) ? juce::jlimit(0.0f, 1.0f, pan) : 0.5f;
+    row.mute = static_cast<bool>(saved.getProperty("mute", false));
+    row.solo = static_cast<bool>(saved.getProperty("solo", false));
+    row.invert = static_cast<bool>(saved.getProperty("invert", false));
+  }
+  // Older parallel snapshots split at every NAM and normalized audible weights.
+  if (isParallelMode() && !mixer.isValid()) {
+    auto& blocks = lane(ChainSide::Left);
+    const auto saved = snapshot.getChildWithName("ChainBlocks");
+    int prefix = 0;
+    float total = 0, soloTotal = 0;
+    int soloCount = 0;
+    for (auto& block : blocks) {
+      if (block->type == ChainBlockType::NAM) {
+        const auto settings = saved.getChildWithProperty("id", juce::String(block->id));
+        auto& row = parallelLanes.emplace_back();
+        row.gain = static_cast<float>(settings.getProperty("parallelWeight", 1.0f));
+        row.mute = static_cast<bool>(settings.getProperty("parallelMute", false));
+        row.solo = static_cast<bool>(settings.getProperty("parallelSolo", false));
+        row.invert = static_cast<bool>(settings.getProperty("parallelInvert", false));
+        if (!row.mute) {
+          total += row.gain;
+          if (row.solo) {
+            ++soloCount;
+            soloTotal += row.gain;
+          }
+        }
+      }
+      if (parallelLanes.empty()) {
+        ++prefix;
+      }
+      else {
+        block->parallelLane = static_cast<int>(parallelLanes.size()) - 1;
+      }
+    }
+    if (!parallelLanes.empty() && prefix > 0) {
+      auto& head = lane(ChainSide::Head);
+      head.insert(head.end(), std::make_move_iterator(blocks.begin()),
+                  std::make_move_iterator(blocks.begin() + prefix));
+      blocks.erase(blocks.begin(), blocks.begin() + prefix);
+    }
+    for (auto& row : parallelLanes) {
+      const float scale = row.solo && soloCount ? soloTotal : total;
+      row.gain = scale > 0 ? juce::jlimit(0.0f, 2.0f, row.gain / scale) : 1.0f;
+    }
+  }
+  for (auto& row : parallelLanes) {
+    row.prepare(chainSampleRate());
+  }
+}
+
 TONE3000Processor::Lane TONE3000Processor::restoreChainSnapshot(const juce::ValueTree& stored) {
   Lane retired;
   if (!stored.isValid())
@@ -264,9 +341,14 @@ TONE3000Processor::Lane TONE3000Processor::restoreChainSnapshot(const juce::Valu
   for (auto& [id, b] : live)
     retired.push_back(std::move(b));
 
-  const bool wasStereo = stereoEnabled.load();
+  const bool wasStereo = isStereoMode();
   const bool snapStereo = static_cast<bool>(snapshot.getProperty("stereoEnabled", false));
-  stereoEnabled.store(snapStereo);
+  const bool parallel = static_cast<bool>(snapshot.getProperty("parallelEnabled", false));
+  chainMode.store(parallel     ? ChainMode::Parallel
+                  : snapStereo ? ChainMode::Stereo
+                               : ChainMode::Mono);
+
+  restoreParallelLanes(snapshot);
 
   // Every lane gets its shape for the restored routing, so the rig comes
   // back exactly as it looked when the snapshot was taken.
@@ -276,7 +358,7 @@ TONE3000Processor::Lane TONE3000Processor::restoreChainSnapshot(const juce::Valu
   // Mirrors setStereoMode: the right chain's engines must be ready before the
   // audio thread starts running them. (The other lanes are always live, so
   // their blocks are prepared as they load, like the Left chain's.)
-  if (snapStereo && !wasStereo)
+  if (isStereoMode() && !wasStereo)
     prepareChain(lane(ChainSide::Right));
 
   // Engines kept by the reconciliation were built for the voice count in

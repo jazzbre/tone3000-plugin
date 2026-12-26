@@ -4,6 +4,7 @@
 
 #include <juce_core/juce_core.h>
 
+#include "../../include/ChainMode.h"
 #include <iterator>
 #include <optional>
 #include <string>
@@ -136,6 +137,7 @@ struct ToneSummary {
 };
 
 struct ChainItem {
+  int parallelLane = 0;
   std::string blockId;
   bool isInsert = true;
 
@@ -186,6 +188,9 @@ struct ChainState {
   std::string auditionBlockId;
   std::optional<ActivePreset> preset;
   bool stereoEnabled = false;
+  bool parallelEnabled = false;
+  bool parallelLimiter = false;
+  std::vector<ParallelMix> parallelLanes;
   ChainSide activeSide = ChainSide::left;
   bool stereoInput = false;
   bool stereoOutput = true;

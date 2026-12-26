@@ -135,6 +135,8 @@ std::map<Key, String> buildTable() {
   t[Key::settings] = U("Settings: plugin and audio options.");
   t[Key::account] = U("Account: settings and TONE3000 sign-out.");
   t[Key::monoMode] = U("Mono: one chain, both outputs.");
+  t[Key::parallelMode] =
+      U("Parallel: mix independent chains. PRE and POST are shared by all lanes.");
   t[Key::stereoMode] = U("Stereo: Left and Right chains, side by side.");
 
   // Presets
